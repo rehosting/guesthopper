@@ -73,6 +73,17 @@ class GuestCmdTests(unittest.TestCase):
             with self.assertRaisesRegex(guest_cmd.GuestCommandError, "Multiple vsockets"):
                 guest_cmd.find_vsocket(tmpdir)
 
+    def test_find_vsocket_ignores_guest_to_host_listeners(self):
+        # vhost-device-vsock forwards a guest's connection to host port P to
+        # "<socket>_P", so a run that listens on one has two similar names.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name in ("vsocket", "vsocket_49617"):
+                open(os.path.join(tmpdir, name), "w").close()
+            self.assertEqual(guest_cmd.find_vsocket(tmpdir), os.path.join(tmpdir, "vsocket"))
+            os.remove(os.path.join(tmpdir, "vsocket"))
+            with self.assertRaisesRegex(guest_cmd.GuestCommandError, "No vsocket"):
+                guest_cmd.find_vsocket(tmpdir)
+
     def test_find_vsocket_errors_when_missing(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             with self.assertRaisesRegex(guest_cmd.GuestCommandError, "No vsocket"):
