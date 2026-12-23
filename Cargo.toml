@@ -23,6 +23,10 @@ tokio-vsock = "0"
 shlex = "*"
 #don't forgot .cargo/config for linker configs!
 
+[dev-dependencies]
+# Paused clock, for tests of timeouts. Not in the agent itself.
+tokio = { version = "1", features = ["test-util"] }
+
 # The agent is staged into the guest and resident there; guest RAM is limited
 # and page faults are emulated, so optimize the release build for size.
 [profile.release]

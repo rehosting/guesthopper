@@ -164,6 +164,12 @@ fn exit_fields(
 /// end so the slot is freed (the kernel owns the stuck task's eventual cleanup).
 const REAP_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a new client may take to send its REQUEST. Clients send it as soon as
+/// they are connected, so this is much shorter than the idle timeout: until then a
+/// client holds one of the agent's few sessions for nothing.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT_STEPS: u32 = 10;
+
 /// Bytes of input held for a command that is slow to read them. Enough to read on
 /// past a normal client's input and still see its keepalives.
 const INPUT_QUEUE: usize = 256 * 1024;
@@ -446,15 +452,37 @@ async fn drive<R>(
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    // Bound the initial REQUEST read the same way the verb loops bound theirs.
-    // Without this a client that CONNECTs and then sends nothing -- or dribbles
-    // a partial header and stalls -- parks the session forever: `cancel` is only
-    // armed once a verb handler runs, so nothing tears it down, and the stream +
-    // writer task leak. A zero-cost slowloris. Give up if no REQUEST arrives in
-    // time.
-    let first = match timeout(idle_timeout, frame::read_frame(reader)).await {
-        Err(_elapsed) => return Ok(()),
-        Ok(r) => r?,
+    // Bound the initial REQUEST read. Without this a client that CONNECTs and then
+    // sends nothing -- or dribbles a partial header and stalls -- parks the session
+    // forever: a zero-cost slowloris.
+    let limit = REQUEST_TIMEOUT.min(idle_timeout);
+    let overdue = async {
+        // In steps, so that time the guest spent stopped counts as one of them. The
+        // request may have arrived meanwhile and not have been delivered yet.
+        for _ in 0..REQUEST_TIMEOUT_STEPS {
+            tokio::time::sleep(limit / REQUEST_TIMEOUT_STEPS).await;
+        }
+    };
+    let first = tokio::select! {
+        biased;
+        r = frame::read_frame(reader) => r,
+        _ = overdue => {
+            // Also frees the session now, not when the client closes.
+            cancel.fire();
+            return Ok(());
+        }
+    };
+    let first = match first {
+        Ok(f) => f,
+        Err(e) => {
+            // A malformed frame is reported. After any other error there is nobody
+            // to tell, and trying can take the whole write timeout: on Linux 4.10 a
+            // vsock whose peer left before the accept never becomes writable.
+            if e.kind() != std::io::ErrorKind::InvalidData {
+                cancel.fire();
+            }
+            return Err(e.into());
+        }
     };
     let req = match first {
         Some(f) if f.ftype == frame::FRAME_REQUEST => {

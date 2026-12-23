@@ -422,6 +422,91 @@ async fn silent_client_that_sends_no_request_is_dropped() {
     assert!(done.is_ok(), "session did not give up on a silent (no-request) client");
 }
 
+/// Serve `reader` and `writer` with the agent's default timeouts. Returns how long
+/// it took, on the tests' paused clock.
+async fn time_to_serve<R, W>(reader: R, writer: W) -> std::time::Duration
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let start = tokio::time::Instant::now();
+    let _ = serve_session(
+        reader,
+        writer,
+        Arc::new("/bin/sh".to_string()),
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(60),
+        None,
+    )
+    .await;
+    start.elapsed()
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_without_a_request_does_not_hold_its_session() {
+    // It stays connected, so nothing but the request's own limit ends this.
+    let (_host, guest) = duplex(1024);
+    let (rd, wr) = split(guest);
+    let took = time_to_serve(rd, wr).await;
+    assert!(took <= std::time::Duration::from_secs(11), "held for {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_gone_before_the_accept_does_not_hold_its_session() {
+    // What Linux 4.10 makes of it: reads fail, and it never becomes writable.
+    let took = time_to_serve(NotConnected, NotConnected).await;
+    assert!(took <= std::time::Duration::from_secs(1), "held for {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_request_is_still_served() {
+    let (mut host, guest) = duplex(1024);
+    let (rd, wr) = split(guest);
+    let session = tokio::spawn(time_to_serve(rd, wr));
+    tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+    // An unknown verb is answered without starting a process.
+    frame::write_frame(&mut host, frame::FRAME_REQUEST, br#"{"verb":"nope"}"#).await.unwrap();
+    let r = collect(&mut host).await;
+    assert!(r.error.unwrap().contains("unsupported verb"));
+    drop(host);
+    session.await.unwrap();
+}
+
+/// A vsock on Linux 4.10 whose peer closed before it was accepted.
+struct NotConnected;
+
+impl AsyncRead for NotConnected {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::NotConnected.into()))
+    }
+}
+
+impl tokio::io::AsyncWrite for NotConnected {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
 /// AsyncRead that returns its buffer once, then parks forever (never EOF) --
 /// models a vsock whose read side never signals an abrupt peer death.
 struct OnceThenPending {
