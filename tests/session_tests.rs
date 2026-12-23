@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use guesthopper::frame::{self, Frame};
-use guesthopper::session::run_session;
+use guesthopper::session::{run_session, serve_session};
 use tokio::io::{split, duplex, AsyncRead, AsyncWriteExt};
 
 /// Drive one session: send a REQUEST, then collect frames until EXIT/ERROR.
@@ -813,5 +813,33 @@ async fn end_of_input_ends_a_terminal_session() {
         assert_eq!(r.reason.as_deref(), Some("exited"), "{input:?}: {text:?}");
         assert_eq!(r.exit_code, Some(if input.contains("exit 5") { 5 } else { 0 }), "{input:?}");
         assert!(text.contains(wanted), "{input:?}: {text:?}");
+    }
+}
+
+#[tokio::test]
+async fn finished_session_leaves_closing_to_the_client() {
+    // Closing first would make the vsock device drop what it still holds for a
+    // slow client. A client that never closes must not keep the slot, though.
+    for client_closes in [true, false] {
+        let (host, guest) = duplex(1 << 16);
+        let (g_rd, g_wr) = split(guest);
+        let (idle, write) = (std::time::Duration::from_secs(60), IDLE);
+        let shell = Arc::new("/bin/sh".to_string());
+        let session = tokio::spawn(serve_session(g_rd, g_wr, shell, idle, write, None));
+        let (mut rd, mut wr) = split(host);
+        let req = serde_json::json!({ "verb": "exec", "cmd": "echo hi" });
+        frame::write_frame(&mut wr, frame::FRAME_REQUEST, &serde_json::to_vec(&req).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(collect(&mut rd).await.exit_code, Some(0));
+        tokio::time::sleep(IDLE / 3).await;
+        assert!(!session.is_finished(), "closed before the client did");
+        let start = std::time::Instant::now();
+        if client_closes {
+            wr.shutdown().await.unwrap();
+        }
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), session).await;
+        assert!(done.is_ok(), "the session outlived a client that never closes");
+        assert_eq!(client_closes, start.elapsed() < IDLE / 3);
     }
 }

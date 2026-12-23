@@ -4,7 +4,7 @@ use log::{info, warn, error};
 use env_logger;
 use std::sync::Arc;
 
-use guesthopper::session::run_session;
+use guesthopper::session::serve_session;
 
 mod portalcall;
 use portalcall::{URegSize, RegSize};
@@ -172,7 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // releasing the slot.
             let _permit = permit;
             let (reader, writer) = tokio::io::split(vsock);
-            if let Err(e) = run_session(
+            if let Err(e) = serve_session(
                 reader,
                 writer,
                 shell_clone,

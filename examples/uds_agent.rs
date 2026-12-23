@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use guesthopper::session::run_session;
+use guesthopper::session::serve_session;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             let (reader, writer) = tokio::io::split(stream);
-            let _ = run_session(
+            let _ = serve_session(
                 reader,
                 writer,
                 shell,

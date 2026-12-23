@@ -316,15 +316,60 @@ fn kill_group(pid: Option<u32>) {
     }
 }
 
-/// Run one session to completion over the given reader/writer halves.
-pub async fn run_session<R, W>(
-    mut reader: R,
+/// [`run_session`], and then leave closing the connection to the client.
+///
+/// The vhost-user vsock device on the host may still hold the last part of the
+/// output for a client that is slow to take it. When the guest closes first and
+/// that part is not gone soon after, the device drops it. So wait until the
+/// client, which has the EXIT frame to go by, closes its end. A client that does
+/// not is dropped after `write_timeout`.
+pub async fn serve_session<R, W>(
+    reader: R,
     writer: W,
     shell: Arc<String>,
     idle_timeout: Duration,
     write_timeout: Duration,
     default_deadline: Option<Duration>,
 ) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (result, connection) =
+        session(reader, writer, shell, idle_timeout, write_timeout, default_deadline).await;
+    if let Some((mut reader, _writer)) = connection {
+        let mut discarded = [0u8; 256];
+        let closed = async { while matches!(reader.read(&mut discarded).await, Ok(n) if n > 0) {} };
+        let _ = timeout(write_timeout, closed).await;
+    }
+    result
+}
+
+/// Run one session to completion over the given reader/writer halves.
+pub async fn run_session<R, W>(
+    reader: R,
+    writer: W,
+    shell: Arc<String>,
+    idle_timeout: Duration,
+    write_timeout: Duration,
+    default_deadline: Option<Duration>,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    session(reader, writer, shell, idle_timeout, write_timeout, default_deadline).await.0
+}
+
+/// Run one session. Also returns the connection, if the client is still there.
+async fn session<R, W>(
+    mut reader: R,
+    writer: W,
+    shell: Arc<String>,
+    idle_timeout: Duration,
+    write_timeout: Duration,
+    default_deadline: Option<Duration>,
+) -> (anyhow::Result<()>, Option<(R, W)>)
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -356,24 +401,24 @@ where
         loop {
             tokio::select! {
                 biased;
-                _ = cancel_w.wait() => break,
+                _ = cancel_w.wait() => return None,
                 maybe = rx.recv() => match maybe {
                     Some((ftype, payload)) => {
                         tokio::select! {
                             biased;
-                            _ = cancel_w.wait() => break,
+                            _ = cancel_w.wait() => return None,
                             r = timeout(write_timeout, frame::write_frame(&mut w, ftype, &payload)) => {
                                 // Timed out (Err elapsed) == an alive-but-not-
                                 // reading peer stalling us; inner Err == a write
                                 // error (RST). Either way, tear the session down.
                                 if r.is_err() || r.unwrap().is_err() {
                                     cancel_w.fire();
-                                    break;
+                                    return None;
                                 }
                             }
                         }
                     }
-                    None => break, // all senders dropped: session done
+                    None => return Some(w), // all senders dropped: session done
                 }
             }
         }
@@ -386,8 +431,8 @@ where
     drop(tx);
     // Bounded by construction: the writer exits when the channel closes (all
     // senders dropped) or when `cancel` fires, so this never parks forever.
-    let _ = writer_task.await;
-    result
+    let writer = writer_task.await.unwrap_or(None);
+    (result, writer.map(|w| (reader, w)))
 }
 
 async fn drive<R>(
