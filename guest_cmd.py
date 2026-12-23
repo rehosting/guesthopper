@@ -35,6 +35,10 @@ PING_INTERVAL_S = 5
 # wait between frames is handled by select() + PING, not by this socket timeout.
 FRAME_READ_TIMEOUT_S = 30
 
+# Most input to hold for the guest at a time. No more is read until this much
+# has been sent, so a command that doesn't read its input slows the sender down.
+STDIN_CHUNK = 32 * 1024
+
 
 def prepare_command(command):
     return f"export PATH=/igloo/utils:$PATH; {command}"
@@ -63,10 +67,14 @@ def find_vsocket(search_root="/tmp"):
     return matches[0]
 
 
-def write_frame(sock, ftype, payload=b""):
+def encode_frame(ftype, payload=b""):
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
-    sock.sendall(bytes([ftype]) + struct.pack(">I", len(payload)) + payload)
+    return bytes([ftype]) + struct.pack(">I", len(payload)) + payload
+
+
+def write_frame(sock, ftype, payload=b""):
+    sock.sendall(encode_frame(ftype, payload))
 
 
 def _recv_line(sock, limit=4096):
@@ -121,16 +129,18 @@ def run_guest(unix_socket, port, command, use_stdio=True, deadline=None):
             # keepalive PINGs, below).
             sock.settimeout(FRAME_READ_TIMEOUT_S)
 
-            result = run_guest_with_socket(sock, port, command, deadline=deadline)
+            if not use_stdio:
+                return run_guest_with_socket(sock, port, command, deadline=deadline)["stdout"]
+            result = _run_command(sock, port, command, deadline, _input_fd())
     except OSError as e:
         raise GuestCommandError(f"Socket error while talking to {unix_socket}: {e}") from e
 
-    if not use_stdio:
-        return result["stdout"]
-
-    print(result["stdout"], end="")
-    if result["stderr"]:
-        print(result["stderr"], file=sys.stderr, end="")
+    # The command's own bytes: decoding them would damage anything that isn't text.
+    for stream, data in ((sys.stdout, result["stdout"]), (sys.stderr, result["stderr"])):
+        if data:
+            stream.flush()
+            stream.buffer.write(data)
+            stream.buffer.flush()
     # Distinguish an abnormal end from a plain non-zero exit so a killed command
     # doesn't look like it merely failed.
     if result.get("reason") == "timeout":
@@ -140,7 +150,27 @@ def run_guest(unix_socket, port, command, use_stdio=True, deadline=None):
     sys.exit(result["exit_code"])
 
 
+def _input_fd():
+    """The descriptor to forward as the command's input, or None for no input.
+
+    A terminal is not forwarded: a one-shot command would otherwise take what
+    is typed for the next command. Use --shell to type to the guest."""
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None  # started with its standard input closed
+    return None if os.isatty(fd) else fd
+
+
 def run_guest_with_socket(sock, port, command, deadline=None):
+    """Run a command that gets no input; its output is returned as text."""
+    result = _run_command(sock, port, command, deadline, None)
+    for stream in ("stdout", "stderr"):
+        result[stream] = result[stream].decode("utf-8", errors="replace")
+    return result
+
+
+def _run_command(sock, port, command, deadline, stdin_fd):
     # vhost-device-vsock hybrid handshake: CONNECT <port> / expect OK <port>.
     # This is the transport's, not guesthopper's -- unchanged by the framing
     # rework. The guest agent sends no bytes until it receives our REQUEST, so
@@ -167,31 +197,61 @@ def run_guest_with_socket(sock, port, command, deadline=None):
         if deadline is not None:
             request["deadline"] = deadline
         write_frame(sock, FRAME_REQUEST, json.dumps(request).encode("utf-8"))
-        return _collect_result(sock)
+        if stdin_fd is None:
+            # Without this a command that reads its input waits until its deadline.
+            write_frame(sock, FRAME_STDIN_EOF)
+        return _collect_result(sock, stdin_fd)
     except OSError as e:
         raise GuestCommandError(f"Failed while running guest command: {e}") from e
 
 
-def _collect_result(sock):
-    """Drain frames until EXIT, returning the legacy {stdout,stderr,exit_code} dict."""
+def _collect_result(sock, stdin_fd=None):
+    """Forward `stdin_fd` (if any) to the command and collect its output until
+    EXIT, returning {stdout,stderr,exit_code,reason} with the output as bytes.
+
+    One loop does both, and never waits for the guest to take input while there
+    is output to read: the guest may be waiting for exactly that."""
     import select
+    import time
 
     stdout = bytearray()
     stderr = bytearray()
     exit_code = None
     reason = None
+    unsent = b""  # the frame being sent
+    last_sent = time.monotonic()
 
     while True:
-        # Keep the session alive on the agent side during a long, quiet command:
-        # send a PING whenever no output has arrived for PING_INTERVAL_S. A
-        # socket without a real fileno (e.g. an in-memory test fake) can't be
+        # Keep the session alive on the agent side: it ends one that has sent
+        # it nothing for a while, even if the command is producing output.
+        if not unsent and time.monotonic() - last_sent >= PING_INTERVAL_S:
+            unsent = encode_frame(FRAME_PING)
+        watch = [sock]
+        if stdin_fd is not None and not unsent:
+            watch.append(stdin_fd)
+        # A socket without a real fileno (e.g. an in-memory test fake) can't be
         # polled -- fall back to a plain blocking read (no keepalive needed).
         try:
-            readable, _, _ = select.select([sock], [], [], PING_INTERVAL_S)
+            readable, writable, _ = select.select(
+                watch, [sock] if unsent else [], [], PING_INTERVAL_S)
         except (TypeError, OSError, ValueError):
-            readable = True
-        if not readable:
-            write_frame(sock, FRAME_PING)
+            readable, writable = [sock], []
+
+        if writable:
+            try:
+                unsent = unsent[sock.send(unsent):]
+                last_sent = time.monotonic()
+            except OSError:
+                # The guest has stopped listening, which it does once the
+                # command has ended. Its EXIT may still be on the way.
+                unsent, stdin_fd, last_sent = b"", None, float("inf")
+        if stdin_fd is not None and stdin_fd in readable:
+            data = os.read(stdin_fd, STDIN_CHUNK)
+            if data:
+                unsent = encode_frame(FRAME_STDIN, data)
+            else:
+                unsent, stdin_fd = encode_frame(FRAME_STDIN_EOF), None
+        if sock not in readable:
             continue
         frame = read_frame(sock)
         if frame is None:
@@ -217,8 +277,8 @@ def _collect_result(sock):
         raise GuestCommandError("Guest command closed without an EXIT frame")
 
     return {
-        "stdout": stdout.decode("utf-8", errors="replace"),
-        "stderr": stderr.decode("utf-8", errors="replace"),
+        "stdout": bytes(stdout),
+        "stderr": bytes(stderr),
         "exit_code": exit_code,
         "reason": reason,
     }
@@ -279,6 +339,7 @@ def run_shell(unix_socket, port):
     import select
     import signal
     import termios
+    import time
     import tty
 
     stdin_fd = sys.stdin.fileno()
@@ -331,24 +392,25 @@ def run_shell(unix_socket, port):
                 # makes the guest RST the connection, which can beat the EXIT
                 # frame to us (lost exit code + spurious "connection reset").
                 watch = [stdin_fd, sock_fd]
+                last_ping = time.monotonic()
                 while True:
                     readable, _, _ = select.select(watch, [], [], PING_INTERVAL_S)
-                    if not readable:
-                        # Idle: keepalive so the agent doesn't time the session
-                        # out while the user is just sitting at the prompt.
-                        write_frame(sock, FRAME_PING)
-                        continue
+                    if time.monotonic() - last_ping >= PING_INTERVAL_S:
+                        # Keepalive so the agent doesn't time the session out
+                        # while nobody types, whether or not there is output.
+                        _send_unless_gone(sock, FRAME_PING)
+                        last_ping = time.monotonic()
                     if stdin_fd in readable:
                         data = os.read(stdin_fd, 4096)
                         if not data:
-                            write_frame(sock, FRAME_STDIN_EOF)
+                            _send_unless_gone(sock, FRAME_STDIN_EOF)
                             watch = [sock_fd]
                         else:
-                            write_frame(sock, FRAME_STDIN, data)
+                            _send_unless_gone(sock, FRAME_STDIN, data)
                     if sock_fd in readable:
                         frame = read_frame(sock)
                         if frame is None:
-                            break
+                            raise GuestCommandError("Guest shell closed without an EXIT frame")
                         ftype, payload = frame
                         if ftype == FRAME_STDOUT:
                             os.write(sys.stdout.fileno(), payload)
@@ -378,6 +440,15 @@ def run_shell(unix_socket, port):
         raise GuestCommandError(f"Socket error while talking to {unix_socket}: {e}") from e
 
     return exit_code
+
+
+def _send_unless_gone(sock, ftype, payload=b""):
+    """Send a frame; do nothing if the guest has closed the session. What it
+    sent before that, such as the shell's status, can still be read."""
+    try:
+        write_frame(sock, ftype, payload)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
 
 
 def _safe_resize(sock, rows, cols):
