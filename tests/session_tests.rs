@@ -674,3 +674,121 @@ async fn background_writer_does_not_stall_exit() {
     let pid: i32 = String::from_utf8_lossy(&r.stderr).trim().parse().unwrap();
     let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
 }
+
+/// A session driven step by step, with short time limits.
+struct Live {
+    session: tokio::task::JoinHandle<anyhow::Result<()>>,
+    rd: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    wr: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+}
+
+const IDLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+impl Live {
+    async fn start(req: serde_json::Value) -> Self {
+        let (host, guest) = duplex(1 << 20);
+        let (g_rd, g_wr) = split(guest);
+        let minute = std::time::Duration::from_secs(60);
+        let session =
+            tokio::spawn(run_session(g_rd, g_wr, Arc::new("/bin/sh".to_string()), IDLE, minute, None));
+        let (rd, wr) = split(host);
+        let mut live = Self { session, rd, wr };
+        live.send(frame::FRAME_REQUEST, &serde_json::to_vec(&req).unwrap()).await;
+        live
+    }
+
+    async fn send(&mut self, ftype: u8, payload: &[u8]) {
+        frame::write_frame(&mut self.wr, ftype, payload).await.unwrap();
+    }
+
+    /// Keep pinging, as a live client does, until the session's EXIT.
+    async fn finish(mut self) -> Collected {
+        let wr = &mut self.wr;
+        let ping = async {
+            loop {
+                let _ = frame::write_frame(wr, frame::FRAME_PING, b"").await;
+                tokio::time::sleep(IDLE / 5).await;
+            }
+        };
+        let r = tokio::select! {
+            r = tokio::time::timeout(std::time::Duration::from_secs(15), collect(&mut self.rd)) => r,
+            _ = ping => unreachable!(),
+        };
+        r.expect("the session is still running")
+    }
+}
+
+#[tokio::test]
+async fn command_that_reads_its_input_late_is_not_killed() {
+    // More input than the pipe holds, and a command that does not read for
+    // several idle timeouts. The client is alive and says so.
+    let mut live = Live::start(serde_json::json!({ "verb": "exec", "cmd": "sleep 1.5; wc -c" })).await;
+    for _ in 0..4 {
+        live.send(frame::FRAME_STDIN, &[b'x'; 32 * 1024]).await;
+    }
+    live.send(frame::FRAME_STDIN_EOF, b"").await;
+    let r = live.finish().await;
+    assert_eq!(r.reason.as_deref(), Some("exited"));
+    assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "131072");
+}
+
+#[tokio::test]
+async fn more_input_than_the_queue_holds_arrives_whole() {
+    let mut live = Live::start(serde_json::json!({ "verb": "exec", "cmd": "sleep 1; md5sum" })).await;
+    let mut all = Vec::new();
+    for i in 0..60u8 {
+        let piece = vec![i; 32 * 1024];
+        live.send(frame::FRAME_STDIN, &piece).await;
+        all.extend_from_slice(&piece);
+    }
+    live.send(frame::FRAME_STDIN_EOF, b"").await;
+    let r = live.finish().await;
+    let got = String::from_utf8_lossy(&r.stdout).into_owned();
+    let mut want = tokio::process::Command::new("md5sum")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    want.stdin.take().unwrap().write_all(&all).await.unwrap();
+    let want = want.wait_with_output().await.unwrap();
+    assert_eq!(got, String::from_utf8_lossy(&want.stdout));
+}
+
+#[tokio::test]
+async fn dead_client_is_noticed_after_the_command_closed_its_stdin() {
+    // The command's silence, no deadline, and a closed stdin: only watching the
+    // connection can end this session.
+    let req = serde_json::json!({ "verb": "exec", "cmd": "exec <&-; sleep 100", "deadline": 0 });
+    let mut live = Live::start(req).await;
+    tokio::time::sleep(IDLE / 2).await;
+    live.send(frame::FRAME_STDIN, b"x").await;
+    tokio::time::sleep(IDLE / 2).await;
+    live.send(frame::FRAME_STDIN, b"x").await;
+    let Live { session, rd: _rd, mut wr } = live;
+    wr.shutdown().await.unwrap();
+    let done = tokio::time::timeout(std::time::Duration::from_secs(6), session).await;
+    assert!(done.is_ok(), "the session outlived its client");
+}
+
+#[tokio::test]
+async fn full_input_queue_does_not_keep_a_session_for_ever() {
+    // With the queue full nothing is read, so a dead client cannot be noticed.
+    // The session must still end, after 20 idle timeouts. The transport has room
+    // for the rest, and is not closed.
+    for verb in ["exec", "open-pty"] {
+        let req = serde_json::json!({ "verb": verb, "cmd": "sleep 100", "deadline": 0 });
+        let mut live = Live::start(req).await;
+        if verb == "open-pty" {
+            live.send(frame::FRAME_STDIN, b"stty raw; exec sleep 100\n").await;
+            tokio::time::sleep(IDLE / 2).await;
+        }
+        for _ in 0..16 {
+            live.send(frame::FRAME_STDIN, &[b'x'; 32 * 1024]).await;
+        }
+        let start = std::time::Instant::now();
+        let Live { session, rd: _rd, wr: _wr } = live;
+        let done = tokio::time::timeout(IDLE * 30, session).await;
+        assert!(done.is_ok(), "{verb}: the session is still there");
+        assert!(start.elapsed() > IDLE * 10, "{verb}: a live client would have been cut off");
+    }
+}

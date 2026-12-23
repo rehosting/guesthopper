@@ -18,6 +18,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc::{self, Sender};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 use crate::frame;
@@ -162,6 +163,132 @@ fn exit_fields(
 /// post-kill wait is bounded by this; if it elapses we detach and let the session
 /// end so the slot is freed (the kernel owns the stuck task's eventual cleanup).
 const REAP_GRACE: Duration = Duration::from_secs(5);
+
+/// Bytes of input held for a command that is slow to read them. Enough to read on
+/// past a normal client's input and still see its keepalives.
+const INPUT_QUEUE: usize = 256 * 1024;
+
+/// How many idle timeouts a command may leave a *full* input queue untouched.
+///
+/// Nothing is read from the client meanwhile, so its keepalives are not seen, and
+/// a client that has died looks just the same. This is what keeps such a session
+/// from staying for ever, so it must be finite; it is long because the command
+/// may simply be busy with something else.
+const INPUT_STALL_FACTOR: u32 = 20;
+
+/// Host input on its way to the command.
+enum Input {
+    /// The permit is the data's room in the queue.
+    Data(Vec<u8>, OwnedSemaphorePermit),
+    End,
+}
+
+/// Input between the task that reads the client's frames and the one that writes
+/// to the command, so that a command which does not read its input does not stop
+/// the agent from seeing whether the client is still there.
+struct InputQueue {
+    tx: mpsc::UnboundedSender<Input>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Input>>,
+    /// Free bytes. Closed when the command takes no more input.
+    room: Arc<Semaphore>,
+    /// When the command last took some input.
+    last_progress: std::sync::Mutex<Instant>,
+    stall_limit: Duration,
+}
+
+/// The queue has been full for too long.
+struct Stalled;
+
+impl InputQueue {
+    fn new(idle_timeout: Duration) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            tx,
+            rx: tokio::sync::Mutex::new(rx),
+            room: Arc::new(Semaphore::new(INPUT_QUEUE)),
+            last_progress: std::sync::Mutex::new(Instant::now()),
+            stall_limit: idle_timeout.saturating_mul(INPUT_STALL_FACTOR),
+        }
+    }
+
+    /// Queue `data`, waiting for room. Discards it once the queue is closed.
+    async fn push(&self, data: Vec<u8>) -> Result<(), Stalled> {
+        // A frame longer than the queue gets all of it.
+        let room = Arc::clone(&self.room).acquire_many_owned(data.len().min(INPUT_QUEUE) as u32);
+        tokio::pin!(room);
+        let waiting_since = Instant::now();
+        loop {
+            let last = waiting_since.max(*self.last_progress.lock().unwrap());
+            let deadline = last.checked_add(self.stall_limit);
+            let expired = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                permit = &mut room => {
+                    if let Ok(permit) = permit {
+                        let _ = self.tx.send(Input::Data(data, permit));
+                    }
+                    return Ok(());
+                }
+                _ = expired => {
+                    if last >= *self.last_progress.lock().unwrap() {
+                        return Err(Stalled);
+                    }
+                }
+            }
+        }
+    }
+
+    fn end(&self) {
+        let _ = self.tx.send(Input::End);
+    }
+
+    async fn next(&self) -> Option<Input> {
+        self.rx.lock().await.recv().await
+    }
+
+    fn progress(&self) {
+        *self.last_progress.lock().unwrap() = Instant::now();
+    }
+
+    /// The command takes no more input: discard what comes from now on.
+    fn close(&self) {
+        self.room.close();
+    }
+}
+
+/// Read the client's frames until the client is gone, putting its input in
+/// `input`. Frames of other types go to `other`.
+///
+/// A live client keeps this going with FRAME_PING when it is idle. No frame
+/// within `idle_timeout` means that it is gone, a state the vsock transport may
+/// not surface as EOF.
+async fn read_input<R>(
+    reader: &mut R,
+    input: &InputQueue,
+    idle_timeout: Duration,
+    other: impl Fn(u8, &[u8]),
+) where
+    R: AsyncRead + Unpin,
+{
+    while let Ok(Ok(Some(f))) = timeout(idle_timeout, frame::read_frame(reader)).await {
+        match f.ftype {
+            frame::FRAME_STDIN => {
+                if input.push(f.payload).await.is_err() {
+                    log::warn!("dropping a session whose command does not read its input");
+                    return;
+                }
+            }
+            frame::FRAME_STDIN_EOF => input.end(),
+            // PING and unknown frames only show that the client is alive.
+            ftype => other(ftype, &f.payload),
+        }
+    }
+}
 
 /// Wait for an already-signalled child, but never longer than [`REAP_GRACE`].
 /// Returns a synthetic `TimedOut` error (surfaced as EXIT reason "error") rather
@@ -406,67 +533,37 @@ where
         pump(&mut cstderr, frame::FRAME_STDERR, &tx_err, &exited_err).await;
     });
 
-    // Forward host STDIN frames to the child until EOF/close.
+    // Forward host STDIN frames to the child, and watch for the client's end.
     let stdin_task = {
-        let mut cstdin = cstdin;
+        let mut cstdin = cstdin.expect("piped stdin");
+        let input = InputQueue::new(idle_timeout);
         async move {
-            loop {
-                // Bound each read by idle_timeout. A live client keeps this fresh
-                // with FRAME_PING on idle; a lapse means the peer is gone, so fire
-                // cancel (the select below is biased to kill the child on it).
-                match timeout(idle_timeout, frame::read_frame(reader)).await {
-                    Err(_elapsed) => {
-                        cancel.fire();
-                        break;
-                    }
-                    Ok(Ok(Some(f))) if f.ftype == frame::FRAME_STDIN => {
-                        if let Some(si) = cstdin.as_mut() {
-                            // Bound the write into the child's stdin. If the child
-                            // stops draining its stdin, a client that floods more
-                            // than one pipe buffer (~64 KiB) would otherwise park
-                            // this task inside `write_all` with no backstop armed:
-                            // idle_timeout only wraps the read above, the writer's
-                            // write_timeout only fires while the writer is actually
-                            // writing (it sits idle when the child is silent), and
-                            // with `deadline: 0` there is no deadline either -- so
-                            // the session would run forever and never release its
-                            // permit. Cap the stall and, on a lapse, treat the peer
-                            // as gone/wedged and tear down (biased on cancel so a
-                            // concurrent teardown wins immediately).
-                            tokio::select! {
-                                biased;
-                                _ = cancel.wait() => break,
-                                r = timeout(idle_timeout, si.write_all(&f.payload)) => match r {
-                                    Err(_elapsed) => { cancel.fire(); break; }
-                                    Ok(Err(_)) => break, // child closed its stdin
-                                    Ok(Ok(())) => {}
-                                }
-                            }
+            let queue = &input;
+            let write = async move {
+                'input: while let Some(Input::Data(data, _room)) = queue.next().await {
+                    let mut data = &data[..];
+                    while !data.is_empty() {
+                        match cstdin.write(data).await {
+                            Ok(n) if n > 0 => data = &data[n..],
+                            _ => break 'input, // the child closed its stdin
                         }
-                    }
-                    Ok(Ok(Some(f))) if f.ftype == frame::FRAME_STDIN_EOF => {
-                        cstdin = None; // drop -> close child's stdin
-                    }
-                    Ok(Ok(Some(_))) => {} // PING / unknown frames: just liveness
-                    // A transport read EOF/error means the client's whole
-                    // connection dropped -- the protocol signals a *stdin*
-                    // half-close with an explicit FRAME_STDIN_EOF (handled above)
-                    // and never closes the socket for that, so this is a genuine
-                    // disconnect. Fire cancel to tear the command down like the
-                    // pty path hangs up its shell. Without this a *silent*
-                    // long-running command (no output, deadline 0) is orphaned:
-                    // the writer never notices the dead peer (it never writes) and
-                    // there is no deadline, so nothing else would ever reap it.
-                    Ok(Ok(None)) => {
-                        cancel.fire();
-                        break;
-                    }
-                    Ok(Err(_)) => {
-                        cancel.fire();
-                        break;
+                        queue.progress();
                     }
                 }
+                queue.close();
+                drop(cstdin); // the child sees the end of its stdin
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                _ = read_input(reader, &input, idle_timeout, |_, _| ()) => {}
+                _ = write => {}
             }
+            // The protocol signals the end of *stdin* with an explicit
+            // FRAME_STDIN_EOF, and never by closing the connection, so whatever
+            // made the reading stop, the client is gone. Tear the command down
+            // like the pty path hangs up its shell: a *silent* long-running
+            // command with deadline 0 has nothing else that would ever reap it.
+            cancel.fire();
         }
     };
 
@@ -720,46 +817,36 @@ where
         pump_pty(&am_read, &tx_out, &exited_out).await;
     });
 
-    // Host frames -> pty master (STDIN) / window size (RESIZE).
+    // Host frames -> pty master (STDIN) / window size (RESIZE). This ends when
+    // the client is gone, and the select below then hangs up the shell.
     let am_write = Arc::clone(&am);
     let input_task = async move {
-        loop {
-            // Bound each read by idle_timeout; a live client keeps it fresh with
-            // FRAME_PING on idle. A lapse means the peer is gone (a state the
-            // vsock transport may not surface as EOF), so fire cancel and stop --
-            // the select below hangs up the shell either way.
-            match timeout(idle_timeout, frame::read_frame(reader)).await {
-                Err(_elapsed) => {
-                    cancel.fire();
-                    break;
-                }
-                Ok(Ok(Some(f))) if f.ftype == frame::FRAME_STDIN => {
-                    // Bound the write to the pty master. If the shell (or its
-                    // foreground child) stops reading its tty, the master write
-                    // buffer fills and a flooding client parks this task inside
-                    // `write_all_fd` forever. open_pty has NO deadline timer, so
-                    // unlike exec there is not even a slow self-heal: the session
-                    // would leak its permit permanently. Cap the stall and treat a
-                    // lapse as a dead/wedged peer (biased on cancel).
-                    tokio::select! {
-                        biased;
-                        _ = cancel.wait() => break,
-                        r = timeout(idle_timeout, write_all_fd(&am_write, &f.payload)) => match r {
-                            Err(_elapsed) => { cancel.fire(); break; }
-                            Ok(Err(_)) => break,
-                            Ok(Ok(())) => {}
+        let input = InputQueue::new(idle_timeout);
+        let write = async {
+            loop {
+                match input.next().await {
+                    Some(Input::Data(data, _room)) => {
+                        if write_all_fd(&am_write, &data, || input.progress()).await.is_err() {
+                            break;
                         }
                     }
+                    Some(Input::End) => {} // means nothing to a terminal
+                    None => break,
                 }
-                Ok(Ok(Some(f))) if f.ftype == frame::FRAME_RESIZE => {
-                    if let Ok(r) = serde_json::from_slice::<Resize>(&f.payload) {
-                        set_winsize(am_write.get_ref().as_raw_fd(), r.rows, r.cols);
-                    }
-                }
-                Ok(Ok(Some(_))) => {} // PING / unknown frames: just liveness
-                Ok(Ok(None)) => break,
-                Ok(Err(_)) => break,
             }
+            input.close();
+            std::future::pending::<()>().await
+        };
+        let resize = |ftype, payload: &[u8]| {
+            if ftype == frame::FRAME_RESIZE {
+                if let Ok(r) = serde_json::from_slice::<Resize>(payload) {
+                    set_winsize(am_write.get_ref().as_raw_fd(), r.rows, r.cols);
+                }
+            }
+        };
+        tokio::select! {
+            _ = read_input(reader, &input, idle_timeout, resize) => {}
+            _ = write => {}
         }
     };
 
@@ -842,7 +929,12 @@ fn set_winsize(fd: RawFd, rows: u16, cols: u16) {
     unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
 }
 
-async fn write_all_fd(am: &AsyncFd<OwnedFd>, data: &[u8]) -> std::io::Result<()> {
+/// Write all of `data`, calling `progress` whenever some of it was taken.
+async fn write_all_fd(
+    am: &AsyncFd<OwnedFd>,
+    data: &[u8],
+    progress: impl Fn(),
+) -> std::io::Result<()> {
     let mut off = 0;
     while off < data.len() {
         let mut guard = am.writable().await?;
@@ -871,7 +963,10 @@ async fn write_all_fd(am: &AsyncFd<OwnedFd>, data: &[u8]) -> std::io::Result<()>
                     "wrote zero bytes to pty master",
                 ))
             }
-            Ok(Ok(n)) => off += n,
+            Ok(Ok(n)) => {
+                off += n;
+                progress();
+            }
             Ok(Err(e)) => return Err(e),
             Err(_would_block) => continue,
         }
