@@ -18,7 +18,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc::{self, Sender};
-use tokio::time::{timeout, Duration};
+use tokio::time::{timeout, timeout_at, Duration, Instant};
 
 use crate::frame;
 
@@ -395,13 +395,15 @@ where
     let mut cstderr = child.stderr.take().expect("piped stderr");
     let cstdin = child.stdin.take();
 
-    let tx_out = tx.clone();
-    let mut out_task = tokio::spawn(async move {
-        pump(&mut cstdout, frame::FRAME_STDOUT, &tx_out).await;
+    // Fired when the child has exited, to tell the pumps to finish up.
+    let exited = Arc::new(Cancel::default());
+    let (tx_out, exited_out) = (tx.clone(), Arc::clone(&exited));
+    let out_task = tokio::spawn(async move {
+        pump(&mut cstdout, frame::FRAME_STDOUT, &tx_out, &exited_out).await;
     });
-    let tx_err = tx.clone();
-    let mut err_task = tokio::spawn(async move {
-        pump(&mut cstderr, frame::FRAME_STDERR, &tx_err).await;
+    let (tx_err, exited_err) = (tx.clone(), Arc::clone(&exited));
+    let err_task = tokio::spawn(async move {
+        pump(&mut cstderr, frame::FRAME_STDERR, &tx_err, &exited_err).await;
     });
 
     // Forward host STDIN frames to the child until EOF/close.
@@ -530,19 +532,13 @@ where
         }
     };
 
-    // Drain remaining output before signalling exit -- but bound it. If the
-    // command backgrounded a process (`cmd &`) or a killed shell left an orphan
-    // that escaped the group kill (its own setsid), that grandchild inherits the
-    // stdout/stderr pipe write-end, so the pumps never see EOF and would block
-    // EXIT indefinitely. Give the pumps a short grace to flush, then abort them
-    // so their `tx` clones drop and the writer can finish.
-    let grace = Duration::from_millis(250);
-    if timeout(grace, &mut out_task).await.is_err() {
-        out_task.abort();
-    }
-    if timeout(grace, &mut err_task).await.is_err() {
-        err_task.abort();
-    }
+    // Send the rest of the output before signalling exit. This ends: the pumps
+    // wait for more output only briefly from now on (see `pump`), and a client
+    // that does not take what is queued trips the writer's `write_timeout`, which
+    // closes the channel.
+    exited.fire();
+    let _ = out_task.await;
+    let _ = err_task.await;
 
     let (code, reason) = exit_fields(raw, reason_override);
     let payload = serde_json::to_vec(&serde_json::json!({ "code": code, "reason": reason }))?;
@@ -717,39 +713,11 @@ where
     };
 
     // Pty master -> STDOUT frames.
-    let tx_out = tx.clone();
+    let exited = Arc::new(Cancel::default());
+    let (tx_out, exited_out) = (tx.clone(), Arc::clone(&exited));
     let am_read = Arc::clone(&am);
-    let mut out_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; READ_CHUNK];
-        loop {
-            let mut guard = match am_read.readable().await {
-                Ok(g) => g,
-                Err(_) => break,
-            };
-            let res = guard.try_io(|inner| {
-                let n = unsafe {
-                    libc::read(inner.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                };
-                if n < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            });
-            match res {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    if tx_out.send((frame::FRAME_STDOUT, buf[..n].to_vec())).await.is_err() {
-                        break;
-                    }
-                }
-                // When the child exits and its slave fds close, Linux reports
-                // EIO on the master -- treat as EOF.
-                Ok(Err(ref e)) if e.raw_os_error() == Some(libc::EIO) => break,
-                Ok(Err(_)) => break,
-                Err(_would_block) => continue,
-            }
-        }
+    let out_task = tokio::spawn(async move {
+        pump_pty(&am_read, &tx_out, &exited_out).await;
     });
 
     // Host frames -> pty master (STDIN) / window size (RESIZE).
@@ -808,13 +776,10 @@ where
             _ = cancel.wait() => (hangup(&mut child).await, "disconnected"),
         };
 
-    // The child is gone. Unlike a pipe (clean Ok(0) EOF), a pty master does not
-    // reliably deliver a read-readiness edge on HUP, so out_task can park on
-    // readable() forever. Bound the final drain: it flushes buffered output via
-    // the POLLIN edge, then we stop rather than block.
-    if tokio::time::timeout(Duration::from_millis(200), &mut out_task).await.is_err() {
-        out_task.abort();
-    }
+    // The child is gone. Send the rest of its output; see `exec` for why this
+    // ends.
+    exited.fire();
+    let _ = out_task.await;
     let (code, reason) = exit_fields(status, reason_override);
     let payload = serde_json::to_vec(&serde_json::json!({ "code": code, "reason": reason }))?;
     send(tx, frame::FRAME_EXIT, payload).await;
@@ -914,16 +879,123 @@ async fn write_all_fd(am: &AsyncFd<OwnedFd>, data: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
-async fn pump<S>(src: &mut S, ftype: u8, tx: &Tx)
+/// How long to wait for more output once the command has exited.
+const DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// Stream one of the child's output pipes until its end.
+///
+/// The end may never come: a background process (`cmd &`), or one that escaped
+/// the group kill with its own `setsid`, inherits the pipe and can hold it open,
+/// or keep writing, long after the command. So once `exited` fires, send what the
+/// pipe holds at that point, which is all that the command itself wrote, and
+/// whatever else comes within [`DRAIN_GRACE`]. Only waiting for the pipe is
+/// limited. Waiting for the client is not: its output is complete or the session
+/// fails, but it is never cut short with a clean exit status.
+async fn pump<S>(src: &mut S, ftype: u8, tx: &Tx, exited: &Cancel)
 where
-    S: AsyncRead + Unpin,
+    S: AsyncRead + AsRawFd + Unpin,
 {
     let mut buf = vec![0u8; READ_CHUNK];
     loop {
-        match src.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => send(tx, ftype, buf[..n].to_vec()).await,
-            Err(_) => break,
+        let read = tokio::select! {
+            biased;
+            _ = exited.wait() => break,
+            r = src.read(&mut buf) => r,
+        };
+        match read {
+            Ok(n) if n > 0 => send(tx, ftype, buf[..n].to_vec()).await,
+            _ => return,
+        }
+    }
+
+    let mut held: libc::c_int = 0;
+    // SAFETY: FIONREAD stores one int through a valid pointer.
+    unsafe { libc::ioctl(src.as_raw_fd(), libc::FIONREAD as _, &mut held) };
+    let mut held = held.max(0) as usize;
+    let deadline = Instant::now() + DRAIN_GRACE;
+    loop {
+        let read = if held > 0 {
+            src.read(&mut buf).await
+        } else {
+            match timeout_at(deadline, src.read(&mut buf)).await {
+                Ok(r) if Instant::now() < deadline => r,
+                _ => return,
+            }
+        };
+        match read {
+            Ok(n) if n > 0 => {
+                held = held.saturating_sub(n);
+                send(tx, ftype, buf[..n].to_vec()).await;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Most bytes a pty can hold between the slave and the master: the kernel stops
+/// the writer at about half of this.
+const PTY_HELD_MAX: usize = 128 * 1024;
+
+/// Like [`pump`], for a pty master.
+///
+/// A pty does not say how much it holds (output passes through a kernel work
+/// queue), so after the exit this reads until nothing has come for
+/// [`DRAIN_GRACE`] in total, and at most [`PTY_HELD_MAX`]. It also does not
+/// reliably report its end: a master may never become readable on a hangup.
+async fn pump_pty(master: &AsyncFd<OwnedFd>, tx: &Tx, exited: &Cancel) {
+    let mut buf = vec![0u8; READ_CHUNK];
+    let (mut waited, mut sent) = (Duration::ZERO, 0);
+    let mut draining = false;
+    while sent < PTY_HELD_MAX && waited < DRAIN_GRACE {
+        let read = if draining {
+            let start = Instant::now();
+            let r = timeout(DRAIN_GRACE - waited, read_fd(master, &mut buf)).await;
+            waited += start.elapsed();
+            match r {
+                Ok(r) => r,
+                Err(_elapsed) => return,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = exited.wait() => {
+                    draining = true;
+                    continue;
+                }
+                r = read_fd(master, &mut buf) => r,
+            }
+        };
+        match read {
+            Ok(n) if n > 0 => {
+                if draining {
+                    sent += n;
+                }
+                send(tx, frame::FRAME_STDOUT, buf[..n].to_vec()).await;
+            }
+            // When the child exits and its slave fds close, Linux reports EIO on
+            // the master -- treat as EOF.
+            _ => return,
+        }
+    }
+}
+
+/// Read once from a non-blocking fd, when it has something.
+async fn read_fd(fd: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        let mut guard = fd.readable().await?;
+        let res = guard.try_io(|inner| {
+            // SAFETY: `buf` is valid for `buf.len()` bytes.
+            let n = unsafe {
+                libc::read(inner.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+            };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        });
+        if let Ok(r) = res {
+            return r;
         }
     }
 }

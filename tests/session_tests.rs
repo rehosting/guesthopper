@@ -598,3 +598,79 @@ async fn unsupported_verb_reports_error() {
     let _ = session.await.unwrap();
     assert!(r.error.unwrap().contains("unsupported verb"));
 }
+
+/// Send `req` over a small transport, and wait long enough for the command to
+/// have finished and every buffer to be full before reading anything.
+async fn run_with_paused_client(req: serde_json::Value, stdin: &[u8]) -> Collected {
+    let (host, guest) = duplex(16 * 1024);
+    let (g_rd, g_wr) = split(guest);
+    let minute = std::time::Duration::from_secs(60);
+    let session =
+        tokio::spawn(run_session(g_rd, g_wr, Arc::new("/bin/sh".to_string()), minute, minute, None));
+    let (mut h_rd, mut h_wr) = split(host);
+    frame::write_frame(&mut h_wr, frame::FRAME_REQUEST, &serde_json::to_vec(&req).unwrap())
+        .await
+        .unwrap();
+    if !stdin.is_empty() {
+        frame::write_frame(&mut h_wr, frame::FRAME_STDIN, stdin).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(20), collect(&mut h_rd))
+        .await
+        .expect("no EXIT frame");
+    let _ = session.await.unwrap();
+    r
+}
+
+#[tokio::test]
+async fn paused_client_gets_the_end_of_the_output() {
+    // The output is a little more than the send queue and the transport hold, so
+    // the command can exit while its last part is still in the pipe. That part
+    // used to be dropped after 250 ms, with a clean exit status.
+    let size = 64 * 32 * 1024 + 60_000;
+    let cmd = format!("head -c {size} /dev/zero; echo end; echo end >&2; exit 3");
+    let r = run_with_paused_client(serde_json::json!({ "verb": "exec", "cmd": cmd }), b"").await;
+    assert_eq!(r.exit_code, Some(3));
+    assert_eq!(r.reason.as_deref(), Some("exited"));
+    assert_eq!(r.stdout.len(), size + 4);
+    assert!(r.stdout.ends_with(b"end\n"));
+    assert_eq!(r.stderr, b"end\n");
+}
+
+#[tokio::test]
+async fn paused_client_gets_the_end_of_a_terminal_session() {
+    // As above. How much fits before the shell can exit depends on how the pty
+    // splits its output, so try a range of sizes, all at once.
+    let mut sessions = tokio::task::JoinSet::new();
+    for size in (100_000..340_000).step_by(4_000) {
+        sessions.spawn(async move {
+            let input = format!(
+                "stty -echo -onlcr; head -c {size} /dev/zero | tr '\\0' x; echo en''d; exit 3\n"
+            );
+            let req = serde_json::json!({ "verb": "open-pty" });
+            (size, run_with_paused_client(req, input.as_bytes()).await)
+        });
+    }
+    while let Some(r) = sessions.join_next().await {
+        let (size, r) = r.unwrap();
+        assert_eq!(r.exit_code, Some(3));
+        let count = r.stdout.iter().filter(|b| **b == b'x').count();
+        assert!(count >= size, "only {count} of {size} bytes arrived");
+        assert!(String::from_utf8_lossy(&r.stdout).contains("xend"), "the last line is missing");
+    }
+}
+
+#[tokio::test]
+async fn background_writer_does_not_stall_exit() {
+    // Unlike a silent background process, this one always has output ready, so
+    // waiting for the pipe never takes any time.
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run_exec("yes & echo $! >&2; exit 3", None),
+    )
+    .await
+    .expect("exec stalled: EXIT blocked on a backgrounded writer");
+    assert_eq!(r.exit_code, Some(3));
+    let pid: i32 = String::from_utf8_lossy(&r.stderr).trim().parse().unwrap();
+    let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+}
