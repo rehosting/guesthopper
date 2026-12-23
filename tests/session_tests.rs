@@ -792,3 +792,26 @@ async fn full_input_queue_does_not_keep_a_session_for_ever() {
         assert!(start.elapsed() > IDLE * 10, "{verb}: a live client would have been cut off");
     }
 }
+
+#[tokio::test]
+async fn end_of_input_ends_a_terminal_session() {
+    // `cat` uses up one end of file. The last line has no newline in two cases,
+    // once with a shell that leaves line editing to the terminal, and once with
+    // one that does it itself.
+    for (input, wanted) in [
+        ("echo m-$((6*7))\n", "m-42"),
+        ("cat; echo m-$((6*7)); exit 5\n", "m-42"),
+        ("sleep 1.2; echo m-$((6*7))", "m-42"),
+        ("exec bash --norc\necho m-$((6*7))", "m-42"),
+        ("", ""),
+    ] {
+        let mut live = Live::start(serde_json::json!({ "verb": "open-pty" })).await;
+        live.send(frame::FRAME_STDIN, input.as_bytes()).await;
+        live.send(frame::FRAME_STDIN_EOF, b"").await;
+        let r = live.finish().await;
+        let text = String::from_utf8_lossy(&r.stdout).into_owned();
+        assert_eq!(r.reason.as_deref(), Some("exited"), "{input:?}: {text:?}");
+        assert_eq!(r.exit_code, Some(if input.contains("exit 5") { 5 } else { 0 }), "{input:?}");
+        assert!(text.contains(wanted), "{input:?}: {text:?}");
+    }
+}

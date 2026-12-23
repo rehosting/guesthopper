@@ -823,14 +823,21 @@ where
     let input_task = async move {
         let input = InputQueue::new(idle_timeout);
         let write = async {
+            let mut line_open = false;
             loop {
                 match input.next().await {
                     Some(Input::Data(data, _room)) => {
                         if write_all_fd(&am_write, &data, || input.progress()).await.is_err() {
                             break;
                         }
+                        if let Some(last) = data.last() {
+                            line_open = !matches!(last, b'\n' | b'\r');
+                        }
                     }
-                    Some(Input::End) => {} // means nothing to a terminal
+                    Some(Input::End) => {
+                        end_pty_input(&am_write, line_open).await;
+                        break;
+                    }
                     None => break,
                 }
             }
@@ -871,6 +878,43 @@ where
     let payload = serde_json::to_vec(&serde_json::json!({ "code": code, "reason": reason }))?;
     send(tx, frame::FRAME_EXIT, payload).await;
     Ok(())
+}
+
+/// How often to repeat the end of input to a terminal.
+const PTY_EOF_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Tell the programs on a terminal that there is no more input.
+///
+/// A terminal has no lasting end of input, only the end-of-file character
+/// (Ctrl-D), which ends one read of one program, and only at the start of a line.
+/// The character can also get lost when the shell changes the terminal's mode. So
+/// repeat it until the shell has exited, which is when the caller drops this.
+///
+/// `line_open` says that the input stopped in the middle of a line. A cooked
+/// terminal hands that over at the first character. A shell that edits its line
+/// itself needs an Enter, or it would wait for ever; a pipe's last line is run
+/// without one, too.
+async fn end_pty_input(master: &AsyncFd<OwnedFd>, mut line_open: bool) {
+    loop {
+        // The shell needs time to start, or to read what came before.
+        tokio::time::sleep(PTY_EOF_INTERVAL / 4).await;
+        // SAFETY: `t` is a valid termios to fill in. Asking the master gives the
+        // slave's settings.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(master.get_ref().as_raw_fd(), &mut t) } != 0 {
+            return;
+        }
+        let mut keys = Vec::new();
+        if t.c_lflag & libc::ICANON == 0 && line_open {
+            keys.push(b'\r');
+            line_open = false;
+        }
+        keys.push(t.c_cc[libc::VEOF]);
+        if write_all_fd(master, &keys, || ()).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(PTY_EOF_INTERVAL * 3 / 4).await;
+    }
 }
 
 /// Terminal hangup: SIGHUP the shell's process group, escalating to SIGKILL if
