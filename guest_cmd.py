@@ -44,7 +44,9 @@ def find_vsocket(search_root="/tmp"):
     matches = []
     for root, _dirs, files in os.walk(search_root):
         for filename in files:
-            if "vsocket" in filename:
+            # The exact name: guest-to-host listeners sit beside it as
+            # "vsocket_<port>" and are not another guest.
+            if filename == "vsocket":
                 matches.append(os.path.join(root, filename))
 
     if not matches:
