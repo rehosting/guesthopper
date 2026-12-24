@@ -1,8 +1,13 @@
 import json
 import os
+import select
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -121,10 +126,10 @@ class GuestCmdTests(unittest.TestCase):
         )
         line, frames = sock.sent_frames()
         self.assertEqual(line, b"CONNECT 123\n")
-        self.assertEqual(len(frames), 1)
-        ftype, payload = frames[0]
-        self.assertEqual(ftype, guest_cmd.FRAME_REQUEST)
-        req = json.loads(payload)
+        # The request, then the end of the (empty) input.
+        self.assertEqual([f[0] for f in frames],
+                         [guest_cmd.FRAME_REQUEST, guest_cmd.FRAME_STDIN_EOF])
+        req = json.loads(frames[0][1])
         self.assertEqual(req["verb"], "exec")
         self.assertEqual(req["cmd"], "export PATH=/igloo/utils:$PATH; echo out")
         # No --timeout given -> no deadline field, so the agent applies its default.
@@ -203,9 +208,6 @@ class GuestCmdTests(unittest.TestCase):
         then lost the exit code and reported "connection reset by peer".
         Drives the real select/fd path over a unix socketpair + a stdin pipe.
         """
-        import socket
-        import threading
-
         tmpdir = tempfile.mkdtemp()
         sockpath = os.path.join(tmpdir, "vsocket")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -281,6 +283,170 @@ class GuestCmdTests(unittest.TestCase):
                 os.close(stdin_w)
             os.close(stdin_r)
             srv.close()
+
+
+class OneShotCliTests(unittest.TestCase):
+    """The command as a user runs it: a real process, with a guest played by
+    `guest(conn)` on the other end of its socket."""
+
+    CLI = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import guest_cmd; "
+           "guest_cmd.PING_INTERVAL_S = float(sys.argv.pop(1)); sys.exit(guest_cmd.main())")
+
+    def run_cli(self, guest, *args, exit_code=0, ping_interval=5, **popen):
+        with tempfile.TemporaryDirectory() as tmpdir, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            path = os.path.join(tmpdir, "vsocket")
+            srv.bind(path)
+            srv.listen(1)
+            srv.settimeout(20)
+            errors = []
+
+            def serve():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(20)
+                        while conn.recv(1) != b"\n":
+                            pass
+                        conn.sendall(b"OK 1\n")
+                        assert _read_frame_from(conn)[0] == guest_cmd.FRAME_REQUEST
+                        guest(conn)
+                        conn.sendall(_frame(guest_cmd.FRAME_EXIT, json.dumps({"code": exit_code})))
+                        while conn.recv(65536):  # until the client has gone
+                            pass
+                except ConnectionAbortedError:
+                    pass  # `guest` broke the session off
+                except Exception as e:  # noqa: BLE001 - reported below
+                    errors.append(e)
+
+            t = threading.Thread(target=serve)
+            t.start()
+            try:
+                return subprocess.run(
+                    [sys.executable, "-c", self.CLI, os.path.dirname(guest_cmd.__file__),
+                     str(ping_interval), "--socket", path, "--port", "1", *args],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25, **popen)
+            finally:
+                t.join(timeout=30)
+                self.assertEqual(errors, [])
+
+    @staticmethod
+    def read_input(conn):
+        """All input up to its end."""
+        data = b""
+        while True:
+            ftype, payload = _read_frame_from(conn)
+            if ftype == guest_cmd.FRAME_STDIN_EOF:
+                return data
+            if ftype == guest_cmd.FRAME_STDIN:
+                data += payload
+
+    def test_no_input_is_ended_at_once(self):
+        got = []
+        self.run_cli(lambda c: got.append(self.read_input(c)), "cat", stdin=subprocess.DEVNULL)
+        self.assertEqual(got, [b""])
+
+    def test_a_closed_stdin_is_no_input(self):
+        got = []
+        self.run_cli(lambda c: got.append(self.read_input(c)), "cat",
+                     preexec_fn=lambda: os.close(0))
+        self.assertEqual(got, [b""])
+
+    def test_a_terminal_is_not_forwarded(self):
+        master, slave = os.openpty()
+        try:
+            os.write(master, b"typed for the next command\n")
+            got = []
+            self.run_cli(lambda c: got.append(self.read_input(c)), "cat", stdin=slave)
+            self.assertEqual(got, [b""])
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_input_and_output_are_passed_on_byte_for_byte(self):
+        data = bytes(range(256)) * 4096  # 1 MiB, none of it valid UTF-8 as a whole
+
+        def cat(conn):
+            # Echoes each piece before reading more, as `cat` does.
+            while True:
+                ftype, payload = _read_frame_from(conn)
+                if ftype == guest_cmd.FRAME_STDIN_EOF:
+                    return
+                conn.sendall(_frame(guest_cmd.FRAME_STDOUT, payload))
+
+        result = self.run_cli(cat, "cat", input=data)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout == data, "output differs from the input")
+
+    def test_stderr_is_passed_on_byte_for_byte(self):
+        result = self.run_cli(
+            lambda c: c.sendall(_frame(guest_cmd.FRAME_STDERR, b"\xff\xfe\r\n")), "x",
+            stdin=subprocess.DEVNULL)
+        self.assertEqual((result.stdout, result.stderr), (b"", b"\xff\xfe\r\n"))
+
+    def test_output_is_read_while_the_guest_takes_no_input(self):
+        # The command fills its output before it reads: waiting for it to take
+        # the input first would leave both sides waiting for ever.
+        out, data = b"o" * (4 << 20), b"i" * (4 << 20)
+        got = []
+
+        def guest(conn):
+            conn.sendall(_frame(guest_cmd.FRAME_STDOUT, out))
+            got.append(self.read_input(conn))
+
+        result = self.run_cli(guest, "x", input=data)
+        self.assertTrue(result.stdout == out and got == [data])
+
+    def test_a_command_that_ends_early_keeps_its_status(self):
+        # `yes | guest_cmd 'head -1'`: the guest never reads the rest.
+        yes = subprocess.Popen(["yes"], stdout=subprocess.PIPE)
+        try:
+            result = self.run_cli(lambda c: c.shutdown(socket.SHUT_RD), "x",
+                                  stdin=yes.stdout, exit_code=7)
+        finally:
+            yes.stdout.close()
+            yes.wait()
+        self.assertEqual((result.returncode, result.stderr), (7, b""))
+
+    def test_keepalives_are_sent_while_there_is_output(self):
+        # The agent ends a session that has sent it nothing for 30 s, also when
+        # the command prints all the time.
+        for args in (["x"], ["--shell"]):
+            pings = []
+
+            def guest(conn):
+                end = time.monotonic() + 2
+                while time.monotonic() < end:
+                    conn.sendall(_frame(guest_cmd.FRAME_STDOUT, b"."))
+                    while select.select([conn], [], [], 0.05)[0]:
+                        if _read_frame_from(conn)[0] == guest_cmd.FRAME_PING:
+                            pings.append(1)
+
+            with self.subTest(args):
+                self.run_cli(guest, *args, ping_interval=0.3, stdin=subprocess.DEVNULL)
+                self.assertGreater(len(pings), 1)
+
+    def test_a_shell_that_has_ended_keeps_its_output_and_status(self):
+        # Keepalives fail once the guest has closed the session; what it sent
+        # before that must still be read.
+        def guest(conn):
+            conn.sendall(_frame(guest_cmd.FRAME_STDOUT, b"line\n") * 2000
+                         + _frame(guest_cmd.FRAME_EXIT, json.dumps({"code": 5})))
+            conn.close()
+            raise ConnectionAbortedError
+
+        result = self.run_cli(guest, "--shell", ping_interval=0, stdin=subprocess.DEVNULL)
+        self.assertEqual((result.returncode, result.stderr), (5, b""))
+        self.assertEqual(result.stdout, b"line\n" * 2000)
+
+    def test_a_shell_that_breaks_off_is_a_failure(self):
+        def guest(conn):
+            self.read_input(conn)
+            raise ConnectionAbortedError
+
+        result = self.run_cli(guest, "--shell", stdin=subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"without an EXIT frame", result.stderr)
 
 
 def _read_frame_from(conn):

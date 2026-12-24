@@ -448,7 +448,9 @@ if asyncssh is not None:
                     self._chan.write(f"\r\nssh_gateway: {e}\r\n".encode())
                 except Exception:  # noqa: BLE001
                     pass
-            self._chan.exit(0)
+            # The session broke off before the guest reported a status, so the
+            # command may be half done. ssh itself uses 255 for a lost connection.
+            self._chan.exit(255)
 
     def _guest_op(fn):
         """Turn a guest file-operation failure into the SFTP status the client

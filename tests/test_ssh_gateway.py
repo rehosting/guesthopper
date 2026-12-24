@@ -400,5 +400,43 @@ class GuestSFTPServerTests(unittest.TestCase):
         self.assertEqual(asyncio.run(drive()), [b".", b"..", b"ok", b"also-ok"])
 
 
+@requires(asyncssh=sg.asyncssh is not None)
+class ExitStatusTests(unittest.TestCase):
+    """The status an SSH client gets for a guest command."""
+
+    class _Chan:
+        def __init__(self):
+            self.output = b""
+            self.status = None
+
+        def write(self, data):
+            self.output += data
+
+        def exit(self, status):
+            self.status = status
+
+    def _status(self, *frames, partial=b""):
+        async def drive():
+            session = sg.VsockShellSession("/nonexistent", 1)
+            session._chan = self._Chan()
+            session._reader = asyncio.StreamReader()
+            session._reader.feed_data(b"".join(frames) + partial)
+            session._reader.feed_eof()
+            await session._pump_outbound()
+            return session._chan.status
+
+        return asyncio.run(drive())
+
+    def test_the_commands_own_status(self):
+        for code in (0, 3):
+            self.assertEqual(
+                self._status(_frame(guest_cmd.FRAME_EXIT, json.dumps({"code": code}))), code)
+
+    def test_a_session_that_breaks_off_is_not_a_success(self):
+        out = _frame(guest_cmd.FRAME_STDOUT, b"half of the out")
+        self.assertEqual(self._status(out), 255)
+        self.assertEqual(self._status(out, partial=out[:-3]), 255)
+
+
 if __name__ == "__main__":
     unittest.main()
